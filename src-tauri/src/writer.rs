@@ -179,7 +179,7 @@ fn fit_gpt(head: &[u8], card_bytes: u64) -> Result<(Vec<u8>, u64, Vec<u8>, u64),
 fn put_checked(card: &mut dyn Card, at: u64, data: &[u8]) -> Result<(), String> {
     card.seek(SeekFrom::Start(at)).map_err(|e| format!("Seeking on the card: {e}"))?;
     card.write_all(data).map_err(|e| format!("Writing the card's table: {e}"))?;
-    card.sync().map_err(|e| format!("Flushing the card: {e}"))?;
+    card.sync().map_err(|e| card_err("Flushing the card", "written", at, &e))?;
     card.drop_cache().map_err(|e| format!("Clearing the card's cache: {e}"))?;
     card.seek(SeekFrom::Start(at)).map_err(|e| format!("Seeking on the card: {e}"))?;
     let mut back = vec![0u8; data.len()];
@@ -317,11 +317,11 @@ fn write_span(
         }
         let n = CHUNK.min((to - at) as usize);
         image.read_exact(&mut buf[..n]).map_err(|e| format!("Reading the image at byte {at}: {e}"))?;
-        card.write_all(&buf[..n]).map_err(|e| format!("Writing the card at byte {at}: {e}"))?;
+        card.write_all(&buf[..n]).map_err(|e| card_err("Writing the card", "written", at, &e))?;
         at += n as u64;
         progress(Progress::Writing { done: at - from, total });
     }
-    card.sync().map_err(|e| format!("Flushing the card: {e}"))?;
+    card.sync().map_err(|e| card_err("Flushing the card", "written", at, &e))?;
     card.drop_cache().map_err(|e| format!("Clearing the card's cache: {e}"))?;
     drop(image);
 
@@ -336,7 +336,7 @@ fn write_span(
         }
         let n = CHUNK.min((to - at) as usize);
         image.read_exact(&mut buf[..n]).map_err(|e| format!("Reading the image at byte {at}: {e}"))?;
-        card.read_exact(&mut back[..n]).map_err(|e| format!("Reading the card back at byte {at}: {e}"))?;
+        card.read_exact(&mut back[..n]).map_err(|e| card_err("Reading the card back", "checked", at, &e))?;
         if let Some(i) = buf[..n].iter().zip(&back[..n]).position(|(a, b)| a != b) {
             return Err(format!(
                 "The card didn't read back what was written, at byte {}. The card may be failing: \
@@ -404,8 +404,8 @@ pub fn fresh(
     card.seek(SeekFrom::Start(0)).map_err(|e| format!("Seeking on the card: {e}"))?;
     let mut empty = vec![0u8; table];
     empty[510..512].copy_from_slice(&[0x55, 0xAA]);
-    card.write_all(&empty).map_err(|e| format!("Clearing the card's table: {e}"))?;
-    card.sync().map_err(|e| format!("Flushing the card: {e}"))?;
+    card.write_all(&empty).map_err(|e| card_err("Clearing the card's table", "written", 0, &e))?;
+    card.sync().map_err(|e| card_err("Flushing the card", "written", 0, &e))?;
     write_span(card, open, table as u64, image_len, progress, cancelled)?;
     if let Some((fitted_head, tail_at, tail, old_backup)) = fitted {
         // The image's own second header goes, the card's is written at its
@@ -419,8 +419,52 @@ pub fn fresh(
     put_checked(card, 0, &head)
 }
 
+/// The card's error as the person reads it. A card that drops off mid-write
+/// (the reader, the port or the card's contact, for a moment) gave only the
+/// OS's words, "Device not configured (os error 6)" (the maintainer,
+/// 2026-12-17): now it says what happened and what to do. Anything else is
+/// as before.
+pub(crate) fn card_err(said: &str, doing: &str, at: u64, e: &std::io::Error) -> String {
+    if gone(e) {
+        format!(
+            "The card was disconnected while it was being {doing} (at byte {at}). Put it \
+             back in, straight into the computer rather than through a hub if you can, \
+             and run Update again: your games, saves and settings aren't touched."
+        )
+    } else {
+        format!("{said} at byte {at}: {e}")
+    }
+}
+
+/// The OS's ways of saying the device went away: ENXIO, ENODEV, ENOENT,
+/// EIO on macOS and Linux; ERROR_DEVICE_NOT_CONNECTED, ERROR_NOT_READY,
+/// ERROR_NO_SUCH_DEVICE, ERROR_DEV_NOT_EXIST on Windows.
+fn gone(e: &std::io::Error) -> bool {
+    match e.raw_os_error() {
+        #[cfg(unix)]
+        Some(6) | Some(19) | Some(2) | Some(5) => true,
+        #[cfg(windows)]
+        Some(1167) | Some(21) | Some(433) | Some(55) => true,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// The card dropping off mid-write says so, and what to do; any other
+    /// error keeps the OS's words (2026-12-17)
+    #[test]
+    fn card_err_says_a_card_that_dropped_off() {
+        #[cfg(unix)]
+        let gone = std::io::Error::from_raw_os_error(6);
+        #[cfg(windows)]
+        let gone = std::io::Error::from_raw_os_error(1167);
+        let m = super::card_err("Writing the card", "written", 113377280, &gone);
+        assert!(m.contains("disconnected") && m.contains("run Update again") && m.contains("113377280"), "{m}");
+        let other = std::io::Error::new(std::io::ErrorKind::Other, "boom");
+        assert_eq!(super::card_err("Writing the card", "written", 7, &other), "Writing the card at byte 7: boom");
+    }
+
     use super::*;
     use std::io::Cursor;
 
